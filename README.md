@@ -34,28 +34,42 @@ pip install proxygmn
 
 ---
 
-### 🎯 Como Usar (Simples em 3 Passos)
+### 📋 Guia Detalhado do Menu Principal
 
-Usar o **proxygmn** é extremamente simples e não exige nenhuma configuração complexa:
+Ao executar `proxygmn` no seu terminal, você terá acesso a um menu interativo completo. Abaixo está a explicação detalhada de cada uma das **5 opções** disponíveis:
 
-1. **Abra o Gerenciador:**
-   ```bash
-   proxygmn
-   ```
-   *(Na primeira execução, o assistente interativo pedirá sua API Key do Google AI Studio. Você pode cadastrar quantas chaves quiser para habilitar o balanceamento e fallback automático).*
+#### [1] 🚀 Iniciar Gemini CLI com Proxy ativo
+- **O que faz:** Inicia o servidor proxy local em background na sua máquina (em uma porta disponível, ex: `8787`), configura automaticamente as variáveis de ambiente necessárias (`GOOGLE_GEMINI_BASE_URL`) e abre o **Google Gemini CLI** oficial conectado ao proxy.
+- **Vantagem:** Todas as suas chamadas de IA passam a contar com **rotação round-robin** e **fallback automático** (em caso de erro `429 Too Many Requests`, o proxy troca de chave instantaneamente sem que sua requisição falhe).
 
-2. **Gerencie e Teste suas Chaves:**
-   No menu interativo, você pode testar a conexão das chaves cadastradas, adicionar novas chaves ou configurar o ritmo de requisições.
+#### [2] 🔍 Consultar chaves cadastradas e testar status
+- **O que faz:** Exibe uma tabela organizada contendo o ID, Apelido, Chave Mascarada, Status (Ativa/Desativada) e Estado de Cooldown de cada chave. Também exibe o **Dashboard de Métricas em Tempo Real** (total de requisições e fallbacks acionados).
+- **Recurso interativo:** Pergunta se você deseja testar a conexão de todas as chaves instantaneamente com a API do Google AI Studio (`y/n`).
 
-3. **Inicie com o Gemini CLI:**
-   Escolha a opção **[1] Iniciar Gemini CLI com Proxy ativo**. O `proxygmn` sobe o servidor proxy local em background, injeta automaticamente as variáveis de ambiente necessárias (`GOOGLE_GEMINI_BASE_URL`) e abre o seu Gemini CLI com proteção total contra erros de Rate Limit (`HTTP 429`).
+#### [3] ➕ Adicionar nova API Key (Google AI Studio)
+- **O que faz:** Permite cadastrar novas chaves de forma interativa.
+- **Fluxo:** Você cola sua API Key, o sistema valida a chave automaticamente com o Google AI Studio e solicita um apelido amigável (ex: `Chave Secundária`). Se você possuir 2 ou mais chaves cadastradas, o proxy sugere otimizar o delay automático para velocidade máxima (`0.0s`).
+
+#### [4] ⚙️ Remover ou ativar/desativar API Key
+- **O que faz:** Permite gerenciar o ciclo de vida das suas chaves cadastradas.
+- **Ações disponíveis:** Você pode alternar o status de uma chave entre **Ativa** e **Desativada** temporariamente, ou **Remover** permanentemente a chave da sua configuração local.
+
+#### [5] ⏱️ Configurar delay entre requisições (Modo Ritmo Calmo)
+- **O que faz:** Permite ajustar o intervalo (em segundos) entre as requisições (padrão: `4.2s`).
+- **Quando usar:** Essencial se você utiliza **apenas 1 chave**, pois o Google AI Studio impõe limite rígido de requisições por minuto (RPM) no plano gratuito. O delay inteligente insere uma pausa calculada para evitar erros `429`. Se você tiver 2+ chaves, o recomendado é definir como `0.0s` para máxima velocidade com rotação automática.
 
 ---
 
-### 💡 Por que o proxygmn é Indispensável?
-- **Rotação Round-Robin & Fallback Automático:** Se você possui 2 ou mais chaves, o proxy alterna entre elas. Se uma chave atingir o limite de requisições por minuto (`429`), ela entra em cooldown temporário e a requisição é redirecionada instantaneamente para outra chave ativa sem falhar.
-- **Modo Ritmo Calmo:** Para quem usa apenas 1 chave, o proxy insere um delay inteligente configurável entre as chamadas para respeitar o teto do seu plano gratuito.
-- **Dashboard de Métricas:** Acompanhe o consumo e a resiliência em tempo real.
+### 🏛️ Arquitetura
+
+```text
+[ Google Gemini CLI ] 
+       │ (GOOGLE_GEMINI_BASE_URL)
+       ▼
+[ proxygmn Local Proxy ] ──(Round-Robin / Fallback / Cooldown)──► [ Google AI Studio API ]
+       │
+       └─► Gerenciador TUI (~/.config/proxygmn/config.json)
+```
 
 ---
 
@@ -65,27 +79,28 @@ Usar o **proxygmn** é extremamente simples e não exige nenhuma configuração 
 
 ### ⚡ Quick Installation
 
-Install directly from PyPI with a single command:
-
 ```bash
 pip install proxygmn
 ```
 
 ---
 
-### 🎯 How to Use (Simple 3-Step Guide)
+### 📋 Detailed Menu Options Guide
 
-1. **Launch the TUI Manager:**
-   ```bash
-   proxygmn
-   ```
-   *(During first-run onboarding, enter your Google AI Studio API key. You can add multiple keys to enable automatic fallback).*
+#### [1] 🚀 Start Gemini CLI with Active Proxy
+- Starts the local background HTTP proxy server, injects `GOOGLE_GEMINI_BASE_URL`, and launches the official Google Gemini CLI with automatic fallback protection against `429` rate limit errors.
 
-2. **Manage & Test Keys:**
-   Use the interactive menu to test key status, add new API keys, or adjust delays.
+#### [2] 🔍 View Registered Keys & Test Status
+- Displays a clean table of all saved keys along with the **Live Metrics Dashboard** (total requests served and fallback count). Optionally tests live connectivity for all keys.
 
-3. **Run with Gemini CLI:**
-   Select option **[1] Start Gemini CLI with Active Proxy**. The local proxy starts in the background, injects environment variables, and launches the Gemini CLI with 100% protection against `429 Rate Limit` errors.
+#### [3] ➕ Add New API Key (Google AI Studio)
+- Interactively prompts for a new Google AI Studio API key, validates it against official endpoints, and lets you assign a custom label.
+
+#### [4] ⚙️ Remove or Enable/Disable API Key
+- Toggle any key's enabled/disabled state or securely remove it from your local storage.
+
+#### [5] ⏱️ Configure Request Delay (Calm Mode)
+- Adjust the smart pause interval between requests (default: `4.2s`) to prevent rate limits when using a single API key.
 
 ---
 
