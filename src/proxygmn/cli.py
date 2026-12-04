@@ -65,6 +65,10 @@ def launch_gemini_cli(direct_run: bool = False):
         stop_event.set()
         proxy_thread.join(timeout=2.0)
         if not direct_run:
+            metrics = key_manager.get_metrics()
+            console.print("\n[bold cyan]📊 Resumo da Sessão do Proxy:[/bold cyan]")
+            console.print(f" • Total de requisições encaminhadas: [green]{metrics['total_requests']}[/green]")
+            console.print(f" • Fallbacks/rotações por limite (429/503): [yellow]{metrics['fallbacks_count']}[/yellow]")
             console.print("\n[dim]Proxy local encerrado com sucesso.[/dim]")
 
 def view_and_test_keys():
@@ -98,6 +102,14 @@ def view_and_test_keys():
         table.add_row(kid, label, masked, enabled, cd_status)
 
     console.print(table)
+
+    metrics = key_manager.get_metrics()
+    console.print(Panel(
+        f"[bold]Total de Requisições na Sessão:[/bold] [cyan]{metrics['total_requests']}[/cyan] | "
+        f"[bold]Fallbacks por 429/503:[/bold] [yellow]{metrics['fallbacks_count']}[/yellow]",
+        title="📊 Métricas de Consumo e Resiliência",
+        border_style="cyan"
+    ))
 
     if Confirm.ask("\nDeseja testar a conexão de todas as chaves agora?"):
         for k in keys:

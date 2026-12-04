@@ -65,7 +65,7 @@ def find_available_port(start_port: int = 8787) -> int:
 
 def validate_api_key(api_key: str) -> tuple[bool, str]:
     url = f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}"
-    req = urllib.request.Request(url, headers={"User-Agent": "proxygmn/0.1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "proxygmn/0.1.2"})
     try:
         with urllib.request.urlopen(req, timeout=10) as response:
             if response.status == 200:

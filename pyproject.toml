@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proxygmn"
-version = "0.1.0"
+version = "0.1.2"
 description = "Local HTTP proxy and TUI manager for Google Gemini CLI with key rotation, auto-fallback, and rate limiting."
 readme = "README.md"
 requires-python = ">=3.10"

@@ -32,6 +32,10 @@ class KeyManager:
         self.index = 0
         self.cooldowns = {} # key_id -> float (timestamp until cooldown)
         self.last_used = {} # key_id -> float (timestamp)
+        self.total_requests = 0
+        self.key_requests = {} # kid -> int
+        self.key_failures = {} # kid -> int
+        self.fallbacks_count = 0
         self.refresh()
 
     def refresh(self):
@@ -80,11 +84,27 @@ class KeyManager:
             logger.warning(f"All keys in cooldown. Forcing use of key {earliest_kid['id']}")
             return earliest_kid
 
+    def record_success(self, kid):
+        with self.lock:
+            self.total_requests += 1
+            self.key_requests[kid] = self.key_requests.get(kid, 0) + 1
+
     def report_failure(self, kid, status_code):
         with self.lock:
             cooldown_time = time.time() + 60
             self.cooldowns[kid] = cooldown_time
+            self.key_failures[kid] = self.key_failures.get(kid, 0) + 1
+            self.fallbacks_count += 1
             logger.error(f"Key {kid} failed with HTTP {status_code}. Placed in cooldown until {cooldown_time}")
+
+    def get_metrics(self):
+        with self.lock:
+            return {
+                "total_requests": self.total_requests,
+                "key_requests": self.key_requests.copy(),
+                "key_failures": self.key_failures.copy(),
+                "fallbacks_count": self.fallbacks_count
+            }
 
 key_manager = KeyManager()
 
@@ -160,13 +180,14 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             ))
 
             req_headers = headers.copy()
-            req_headers["User-Agent"] = "proxygmn-proxy/0.1.0"
+            req_headers["User-Agent"] = "proxygmn-proxy/0.1.2"
             req_headers["x-goog-api-key"] = api_key
 
             req = urllib.request.Request(target_url, data=body, headers=req_headers, method=method)
 
             try:
                 resp = urllib.request.urlopen(req, timeout=120)
+                key_manager.record_success(kid)
                 break # Success!
             except urllib.error.HTTPError as e:
                 status = e.code
