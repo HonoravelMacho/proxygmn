@@ -3,29 +3,28 @@
 
 Output demo.gif
 
-Set FontSize 16
+Set FontSize 15
 Set Width 1200
-Set Height 700
+Set Height 750
 Set Theme "Dracula"
 Set Padding 20
 
 Hide
-Type "pip install proxygmn"
+Type "python3 -m proxygmn.cli"
 Enter
-Sleep 500ms
+Sleep 1s
 Show
 
-# Start proxygmn TUI
-Type "proxygmn"
+# Press 2 to view keys and metrics dashboard
+Type "2"
 Enter
 Sleep 2.5s
 
-# Navigate menu
-Down
-Sleep 1s
-Down
-Sleep 1s
-Down
-Sleep 1s
+# Press Enter to go back to main menu
 Enter
-Sleep 2s
+Sleep 1s
+
+# Press 0 to exit
+Type "0"
+Enter
+Sleep 1s
