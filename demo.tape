@@ -8,6 +8,7 @@ Set Width 1200
 Set Height 750
 Set Theme "Dracula"
 Set Padding 20
+Set TypingSpeed 120ms
 
 Hide
 Type "python3 -m proxygmn.cli"
@@ -15,21 +16,24 @@ Enter
 Sleep 1s
 Show
 
-# Press 2 to view keys and metrics dashboard
+# Pause on main menu
+Sleep 1.5s
+
+# Press 2 to view keys and test status
 Type "2"
 Enter
-Sleep 2s
+Sleep 2.5s
 
-# Type 'y' to test connection of all keys
+# Type 'y' to confirm key testing
 Type "y"
 Enter
-Sleep 4s
+Sleep 5s
 
-# Press Enter to go back to main menu
+# Return to menu
 Enter
 Sleep 1s
 
-# Press 0 to exit
+# Exit
 Type "0"
 Enter
 Sleep 1s
