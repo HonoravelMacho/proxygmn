@@ -18,7 +18,12 @@ Show
 # Press 2 to view keys and metrics dashboard
 Type "2"
 Enter
-Sleep 2.5s
+Sleep 2s
+
+# Type 'y' to test connection of all keys
+Type "y"
+Enter
+Sleep 4s
 
 # Press Enter to go back to main menu
 Enter
