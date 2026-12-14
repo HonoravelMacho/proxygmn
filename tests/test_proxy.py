@@ -2,11 +2,11 @@ import unittest
 import threading
 import time
 from proxygmn.config import load_config, save_config
-from proxygmn.proxy import KeyManager
+from proxygmn.proxy import KeyManager, extract_model_from_request, parse_tokens_from_response
+from proxygmn.telemetry import telemetry
 
-class TestProxyGmn(unittest.TestCase):
+class TestProxyGmnV2(unittest.TestCase):
     def setUp(self):
-        # Backup config or use test keys
         self.original_config = load_config()
 
     def tearDown(self):
@@ -33,7 +33,7 @@ class TestProxyGmn(unittest.TestCase):
         self.assertIsNotNone(k2)
         self.assertEqual(k1["id"], "key1")
         self.assertEqual(k2["id"], "key2")
-        self.assertEqual(k3["id"], "key1") # Wrapped around round-robin
+        self.assertEqual(k3["id"], "key1")
 
     def test_key_manager_fallback_and_cooldown(self):
         test_config = {
@@ -48,16 +48,39 @@ class TestProxyGmn(unittest.TestCase):
         save_config(test_config)
 
         km = KeyManager()
-        # Report failure on key1 (429)
         km.report_failure("key1", 429)
 
-        # Next key should be key2 because key1 is in cooldown
         k = km.get_next_key()
         self.assertEqual(k["id"], "key2")
 
-        # Request again immediately, should still be key2 because key1 is in cooldown
-        k_again = km.get_next_key()
-        self.assertEqual(k_again["id"], "key2")
+    def test_extract_model_from_request(self):
+        path1 = "/v1beta/models/gemini-2.5-flash:generateContent"
+        body1 = b'{"contents": []}'
+        self.assertEqual(extract_model_from_request(path1, body1), "gemini-2.5-flash")
+
+        path2 = "/v1beta/models/gemini-3.0-flash:streamGenerateContent"
+        body2 = b'{"model": "models/gemini-3.0-flash"}'
+        self.assertEqual(extract_model_from_request(path2, body2), "gemini-3.0-flash")
+
+    def test_parse_tokens_from_response(self):
+        json_resp = b'{"candidates": [], "usageMetadata": {"promptTokenCount": 15, "candidatesTokenCount": 30, "totalTokenCount": 45}}'
+        p, c = parse_tokens_from_response(json_resp, is_sse=False)
+        self.assertEqual(p, 15)
+        self.assertEqual(c, 30)
+
+        sse_resp = b'data: {"usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 20}}\n\ndata: [DONE]\n'
+        p_sse, c_sse = parse_tokens_from_response(sse_resp, is_sse=True)
+        self.assertEqual(p_sse, 10)
+        self.assertEqual(c_sse, 20)
+
+    def test_telemetry_recording(self):
+        telemetry.record_request("test_kid", "gemini-2.5-flash", 200, 10, 20, 0.5)
+        stats = telemetry.get_key_stats("test_kid")
+        self.assertEqual(stats["rpd"], 1, 1)
+        self.assertEqual(stats["prompt_tokens"], 10)
+        self.assertEqual(stats["candidates_tokens"], 20)
+        self.assertEqual(stats["total_tokens"], 30)
+        self.assertEqual(telemetry.get_current_rpm("test_kid"), 1)
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,12 @@ DEFAULT_CONFIG = {
     "provider": "google_ai_studio",
     "port": 8787,
     "delay_seconds": 4.2,
-    "keys": []
+    "keys": [],
+    "model_limits": {
+        "gemini-2.5-flash-lite": {"rpm_limit": 15, "rpd_limit": 1500, "tpm_limit": 1000000},
+        "gemini-2.5-flash": {"rpm_limit": 15, "rpd_limit": 1500, "tpm_limit": 1000000},
+        "gemini-3.0-flash": {"rpm_limit": 10, "rpd_limit": 1000, "tpm_limit": 500000}
+    }
 }
 
 def get_config_dir() -> Path:

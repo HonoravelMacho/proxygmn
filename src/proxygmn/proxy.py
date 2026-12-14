@@ -7,8 +7,10 @@ import urllib.error
 import urllib.parse
 import json
 import logging
+import re
 from pathlib import Path
 from proxygmn.config import load_config
+from proxygmn.telemetry import telemetry
 
 LOG_PATH = Path.home() / ".config" / "proxygmn" / "proxy.log"
 
@@ -25,6 +27,59 @@ def setup_logger():
     return logger
 
 logger = setup_logger()
+
+def extract_model_from_request(path_and_query: str, body: bytes) -> str:
+    # 1. Check URL path for models/{model}
+    m = re.search(r'/models/([^:/]+)', path_and_query)
+    if m:
+        return m.group(1)
+    
+    # 2. Check JSON body
+    if body:
+        try:
+            data = json.loads(body)
+            if isinstance(data, dict):
+                model_val = data.get("model")
+                if model_val:
+                    if "/" in model_val:
+                        return model_val.split("/")[-1]
+                    return model_val
+        except Exception:
+            pass
+    return "gemini-2.5-flash"
+
+def parse_tokens_from_response(content: bytes, is_sse: bool) -> tuple[int, int]:
+    prompt_tokens = 0
+    candidates_tokens = 0
+    
+    if is_sse:
+        try:
+            text = content.decode('utf-8', errors='ignore')
+            for line in text.splitlines():
+                if line.startswith("data: "):
+                    payload = line[6:].strip()
+                    if payload and payload != "[DONE]":
+                        try:
+                            obj = json.loads(payload)
+                            meta = obj.get("usageMetadata", {})
+                            if meta:
+                                prompt_tokens = max(prompt_tokens, meta.get("promptTokenCount", 0))
+                                candidates_tokens = max(candidates_tokens, meta.get("candidatesTokenCount", 0))
+                        except Exception:
+                            pass
+        except Exception:
+            pass
+    else:
+        try:
+            obj = json.loads(content)
+            meta = obj.get("usageMetadata", {})
+            if meta:
+                prompt_tokens = meta.get("promptTokenCount", 0)
+                candidates_tokens = meta.get("candidatesTokenCount", 0)
+        except Exception:
+            pass
+            
+    return prompt_tokens, candidates_tokens
 
 class KeyManager:
     def __init__(self):
@@ -80,9 +135,9 @@ class KeyManager:
                 return key_info
             
             # If all in cooldown, pick the one with earliest cooldown expiry
-            earliest_kid = min(self.keys, key_id=lambda k: self.cooldowns.get(k["id"], 0))
-            logger.warning(f"All keys in cooldown. Forcing use of key {earliest_kid['id']}")
-            return earliest_kid
+            earliest_key = min(self.keys, key=lambda k: self.cooldowns.get(k["id"], 0))
+            logger.warning(f"All keys in cooldown. Forcing use of key {earliest_key['id']}")
+            return earliest_key
 
     def record_success(self, kid):
         with self.lock:
@@ -91,11 +146,12 @@ class KeyManager:
 
     def report_failure(self, kid, status_code):
         with self.lock:
-            cooldown_time = time.time() + 60
+            cooldown_duration = 30 if status_code == 429 else 60
+            cooldown_time = time.time() + cooldown_duration
             self.cooldowns[kid] = cooldown_time
             self.key_failures[kid] = self.key_failures.get(kid, 0) + 1
             self.fallbacks_count += 1
-            logger.error(f"Key {kid} failed with HTTP {status_code}. Placed in cooldown until {cooldown_time}")
+            logger.error(f"Key {kid} failed with HTTP {status_code}. Placed in cooldown for {cooldown_duration}s until {cooldown_time}")
 
     def get_metrics(self):
         with self.lock:
@@ -110,7 +166,6 @@ key_manager = KeyManager()
 
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
-        # Suppress stdout logging completely, use file logger
         logger.info(f"{self.client_address[0]} - {format % args}")
 
     def do_POST(self):
@@ -120,13 +175,17 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self.handle_request_proxy("GET")
 
     def do_OPTIONS(self):
-        self.send_response(200)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "X-goog-api-key, Content-Type")
-        self.end_headers()
+        try:
+            self.send_response(200)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "X-goog-api-key, Content-Type")
+            self.end_headers()
+        except Exception:
+            pass
 
     def handle_request_proxy(self, method):
+        start_time = time.time()
         parsed_path = urllib.parse.urlparse(self.path)
         path_and_query = parsed_path.path
         if parsed_path.query:
@@ -134,6 +193,8 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
         content_length = int(self.headers.get('Content-Length', 0))
         body = self.rfile.read(content_length) if content_length > 0 else None
+
+        model_name = extract_model_from_request(path_and_query, body)
 
         # Extract incoming headers
         headers = {}
@@ -145,27 +206,24 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         max_attempts = max(1, len(key_manager.keys))
         attempt = 0
         resp = None
-        target_url = ""
         used_key = None
 
         while attempt < max_attempts:
             used_key = key_manager.get_next_key()
             if not used_key:
-                self.send_error(503, "No active API keys configured in proxygmn.")
+                try:
+                    self.send_error(503, "No active API keys configured in proxygmn.")
+                except Exception:
+                    pass
                 return
 
             api_key = used_key["api_key"]
             kid = used_key["id"]
 
-            # Construct target URL
-            # Google AI Studio base: https://generativelanguage.googleapis.com
             base_url = "https://generativelanguage.googleapis.com"
-            
-            # Inject key into query params or header
             parsed_url = urllib.parse.urlparse(base_url + path_and_query)
             query_params = urllib.parse.parse_qsl(parsed_url.query, keep_blank_values=True)
             
-            # Update or add key parameter
             new_params = [(k, v) for k, v in query_params if k != 'key']
             new_params.append(('key', api_key))
             
@@ -180,7 +238,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             ))
 
             req_headers = headers.copy()
-            req_headers["User-Agent"] = "proxygmn-proxy/0.1.2"
+            req_headers["User-Agent"] = "proxygmn-proxy/0.2.0"
             req_headers["x-goog-api-key"] = api_key
 
             req = urllib.request.Request(target_url, data=body, headers=req_headers, method=method)
@@ -188,17 +246,19 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             try:
                 resp = urllib.request.urlopen(req, timeout=120)
                 key_manager.record_success(kid)
-                break # Success!
+                break
             except urllib.error.HTTPError as e:
                 status = e.code
                 if status in (429, 503):
-                    logger.warning(f"Key {kid} hit HTTP {status}. Rotating key...")
+                    logger.warning(f"Key {kid} hit HTTP {status} (Rate limit / Quota). Rotating key...")
                     key_manager.report_failure(kid, status)
                     attempt += 1
                     continue
                 else:
-                    # Non-retryable HTTP error, forward response as is
-                    self.forward_error_response(e)
+                    latency = time.time() - start_time
+                    err_body = e.read()
+                    telemetry.record_request(kid, model_name, e.code, 0, 0, latency)
+                    self.forward_error_response(e, err_body)
                     return
             except Exception as e:
                 logger.error(f"Network error with key {kid}: {e}")
@@ -207,64 +267,80 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 continue
 
         if resp is None:
-            self.send_error(503, "All available Gemini API keys exhausted or in cooldown.")
+            try:
+                self.send_error(503, "All available Gemini API keys exhausted or in cooldown.")
+            except Exception:
+                pass
             return
 
-        # Forward successful response with streaming support
+        # Read response and stream, collecting telemetry
         try:
-            self.send_response(resp.status)
-            for header, value in resp.headers.items():
+            resp_status = resp.status
+            resp_headers_dict = dict(resp.headers.items())
+            content_type = resp_headers_dict.get("Content-Type", "")
+            is_sse = "text/event-stream" in content_type or "stream" in path_and_query
+
+            # Read full body for metrics & forwarding
+            resp_content = resp.read()
+            resp.close()
+
+            prompt_tokens, candidates_tokens = parse_tokens_from_response(resp_content, is_sse)
+            latency = time.time() - start_time
+            telemetry.record_request(used_key["id"], model_name, resp_status, prompt_tokens, candidates_tokens, latency)
+
+            # Send response to client
+            self.send_response(resp_status)
+            for header, value in resp_headers_dict.items():
                 if header.lower() in ['transfer-encoding', 'connection', 'content-length']:
                     continue
                 self.send_header(header, value)
-            self.send_header('Transfer-Encoding', 'chunked')
+            self.send_header('Content-Length', str(len(resp_content)))
             self.end_headers()
-
-            # Stream chunks in real-time
-            chunk_size = 4096
-            while True:
-                chunk = resp.read(chunk_size)
-                if not chunk:
-                    break
-                # Write chunk in HTTP chunked transfer encoding format
-                self.wfile.write(f"{len(chunk):X}\r\n".encode('utf-8'))
-                self.wfile.write(chunk)
-                self.wfile.write(b"\r\n")
-                self.wfile.flush()
-            
-            # End of chunked transfer
-            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.write(resp_content)
             self.wfile.flush()
-        except Exception as e:
-            logger.error(f"Error streaming response: {e}")
-        finally:
-            resp.close()
 
-    def forward_error_response(self, e):
+        except (BrokenPipeError, ConnectionResetError):
+            logger.info("Client disconnected (BrokenPipeError or ConnectionResetError).")
+        except Exception as e:
+            logger.error(f"Error handling proxy response: {e}")
+
+    def forward_error_response(self, e, err_body):
         try:
             self.send_response(e.code)
             for header, value in e.headers.items():
                 if header.lower() in ['transfer-encoding', 'connection', 'content-length']:
                     continue
                 self.send_header(header, value)
-            body = e.read()
-            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Content-Length', str(len(err_body)))
             self.end_headers()
-            self.wfile.write(body)
+            self.wfile.write(err_body)
             self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         except Exception as ex:
             logger.error(f"Error forwarding error response: {ex}")
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
+    allow_reuse_address = True
 
 def run_proxy_server(port: int, stop_event: threading.Event):
-    server = ThreadingHTTPServer(("127.0.0.1", port), ProxyHandler)
-    logger.info(f"Proxy server started on port {port}")
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), ProxyHandler)
+        logger.info(f"Proxy server started on port {port}")
+    except Exception as e:
+        logger.error(f"Failed to start proxy server on port {port}: {e}")
+        return
     
     server.timeout = 0.5
     while not stop_event.is_set():
-        server.handle_request()
+        try:
+            server.handle_request()
+        except Exception:
+            pass
     
-    server.server_close()
+    try:
+        server.server_close()
+    except Exception:
+        pass
     logger.info("Proxy server stopped.")

@@ -9,10 +9,12 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.prompt import Prompt, Confirm
+from rich.live import Live
 
 from proxygmn.config import load_config, save_config, find_available_port, validate_api_key
 from proxygmn.onboarding import run_onboarding
 from proxygmn.proxy import run_proxy_server, key_manager
+from proxygmn.dashboard import generate_dashboard_renderable
 
 console = Console()
 
@@ -21,7 +23,51 @@ def mask_key(api_key: str) -> str:
         return f"{api_key[:6]}...{api_key[-4:]}"
     return "********"
 
-def launch_gemini_cli(direct_run: bool = False):
+def launch_gemini_cli_in_new_terminal(port: int):
+    cwd = os.getcwd()
+    gemini_path = shutil.which("gemini") or "gemini"
+    
+    inner_cmd = (
+        f'export GOOGLE_GEMINI_BASE_URL="http://127.0.0.1:{port}"; '
+        f'export GEMINI_API_BASE_URL="http://127.0.0.1:{port}"; '
+        f'export GEMINI_API_KEY="proxygmn-local"; '
+        f'echo "🚀 Gemini CLI conectado ao proxygmn na porta {port}"; '
+        f'exec {gemini_path}'
+    )
+    
+    terminals = [
+        ["gnome-terminal", "--working-directory", cwd, "--", "bash", "-c", inner_cmd],
+        ["konsole", "--workdir", cwd, "-e", "bash", "-c", inner_cmd],
+        ["xfce4-terminal", "--working-directory", cwd, "-e", f"bash -c '{inner_cmd}'"],
+        ["tilix", "--working-directory", cwd, "-e", f"bash -c '{inner_cmd}'"],
+        ["alacritty", "--working-directory", cwd, "-e", "bash", "-c", inner_cmd],
+        ["kitty", "--directory", cwd, "bash", "-c", inner_cmd],
+        ["x-terminal-emulator", "-e", f"cd '{cwd}' && {inner_cmd}"]
+    ]
+    
+    launched = False
+    for term_args in terminals:
+        if shutil.which(term_args[0]):
+            try:
+                subprocess.Popen(term_args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                launched = True
+                break
+            except Exception:
+                continue
+                
+    if not launched:
+        # Fallback if no graphical terminal emulator available
+        console.print("[yellow]Aviso: Nenhum terminal gráfico encontrado. Abrindo Gemini CLI em segundo plano/processo filho...[/yellow]")
+        env = os.environ.copy()
+        env["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{port}"
+        env["GEMINI_API_BASE_URL"] = f"http://127.0.0.1:{port}"
+        env["GEMINI_API_KEY"] = "proxygmn-local"
+        try:
+            subprocess.Popen([gemini_path], env=env)
+        except Exception as e:
+            console.print(f"[red]Erro ao iniciar Gemini CLI: {e}[/red]")
+
+def run_two_terminal_session():
     config = load_config()
     keys = [k for k in config.get("keys", []) if k.get("enabled", True)]
     if not keys:
@@ -35,41 +81,30 @@ def launch_gemini_cli(direct_run: bool = False):
     # Start proxy in background thread
     proxy_thread = threading.Thread(target=run_proxy_server, args=(port, stop_event), daemon=True)
     proxy_thread.start()
-    time.sleep(0.5) # Give it a moment to bind
+    time.sleep(0.4)
 
-    # Check if 'gemini' CLI tool is available
-    gemini_path = shutil.which("gemini")
-    if not gemini_path:
-        console.print("[yellow]Aviso: O comando 'gemini' não foi encontrado no PATH do sistema.[/yellow]")
-        console.print("Tentando executar 'gemini' diretamente mesmo assim...")
-        gemini_cmd = "gemini"
-    else:
-        gemini_cmd = gemini_path
+    # Launch Gemini CLI in separate terminal window
+    launch_gemini_cli_in_new_terminal(port)
 
-    env = os.environ.copy()
-    env["GOOGLE_GEMINI_BASE_URL"] = f"http://127.0.0.1:{port}"
-    env["GEMINI_API_KEY"] = "proxygmn-local"
-
-    if not direct_run:
-        console.print(f"[bold green]✔ Proxy local rodando em http://127.0.0.1:{port}[/bold green]")
-        console.print("[bold cyan]Iniciando o Gemini CLI... (Pressione Ctrl+C para sair)[/bold cyan]\n")
+    console.print(f"[bold green]✔ Proxy server rodando em http://127.0.0.1:{port}[/bold green]")
+    console.print("[bold cyan]Exibindo Dashboard em tempo real. Pressione Ctrl+C para encerrar o proxy e sair.[/bold cyan]\n")
+    time.sleep(1.0)
 
     try:
-        subprocess.run([gemini_cmd], env=env)
-    except FileNotFoundError:
-        console.print(f"[bold red]Erro: O executável do Gemini CLI não pôde ser iniciado.[/bold red]")
-        console.print("Certifique-se de que o Google Gemini CLI está instalado no seu ambiente.")
+        with Live(generate_dashboard_renderable(key_manager), refresh_per_second=2, console=console) as live:
+            while not stop_event.is_set():
+                live.update(generate_dashboard_renderable(key_manager))
+                time.sleep(0.5)
     except KeyboardInterrupt:
         pass
     finally:
         stop_event.set()
         proxy_thread.join(timeout=2.0)
-        if not direct_run:
-            metrics = key_manager.get_metrics()
-            console.print("\n[bold cyan]📊 Resumo da Sessão do Proxy:[/bold cyan]")
-            console.print(f" • Total de requisições encaminhadas: [green]{metrics['total_requests']}[/green]")
-            console.print(f" • Fallbacks/rotações por limite (429/503): [yellow]{metrics['fallbacks_count']}[/yellow]")
-            console.print("\n[dim]Proxy local encerrado com sucesso.[/dim]")
+        metrics = key_manager.get_metrics()
+        console.print("\n[bold cyan]📊 Resumo da Sessão do Proxy:[/bold cyan]")
+        console.print(f" • Total de requisições encaminhadas: [green]{metrics['total_requests']}[/green]")
+        console.print(f" • Fallbacks/rotações por limite (429/503): [yellow]{metrics['fallbacks_count']}[/yellow]")
+        console.print("\n[dim]Proxy local encerrado com sucesso.[/dim]")
 
 def view_and_test_keys():
     config = load_config()
@@ -111,7 +146,7 @@ def view_and_test_keys():
         border_style="cyan"
     ))
 
-    if Confirm.ask("\nDeseja testar a conexão de todas as chaves agora?"):
+    if Confirm.ask("\nDeseja testar a conexão de todas las chaves agora?"):
         for k in keys:
             console.print(f"Testando [cyan]{k['label']}[/cyan] ({mask_key(k['api_key'])})...", end=" ")
             valid, msg = validate_api_key(k['api_key'])
@@ -145,7 +180,6 @@ def add_new_key():
     }
     config["keys"].append(new_key)
     
-    # Adjust delay automatically
     if len(config["keys"]) >= 2 and config["delay_seconds"] > 0:
         if Confirm.ask("Você tem 2 ou mais chaves. Deseja zerar o delay automático para velocidade máxima (rotação e fallback ativos)?", default=True):
             config["delay_seconds"] = 0.0
@@ -220,7 +254,7 @@ def configure_delay():
 
 def main():
     if len(sys.argv) > 1 and sys.argv[1] == "run":
-        launch_gemini_cli(direct_run=True)
+        run_two_terminal_session()
         return
 
     config = load_config()
@@ -232,14 +266,14 @@ def main():
     while True:
         console.clear()
         title_panel = Panel(
-            "[bold cyan]proxygmn[/bold cyan] — Proxy Local & Gerenciador para Google Gemini CLI\n"
-            "[dim]100% Local • Zero Servidores Externos • Zero Telemetria[/dim]",
+            "[bold cyan]proxygmn[/bold cyan] v2.0 — Proxy Local & Observabilidade para Google Gemini CLI\n"
+            "[dim]Dois Terminais (Dashboard + CLI) • Telemetria em Tempo Real • Quota PST • Fallback Inteligente[/dim]",
             border_style="cyan"
         )
         console.print(title_panel)
 
         console.print("\n[bold]Menu Principal:[/bold]")
-        console.print(" [1] [green]Iniciar Gemini CLI com Proxy ativo[/green]")
+        console.print(" [1] [green]Iniciar Arquitetura de Dois Terminais (Dashboard no Proxy + Nova Janela Gemini CLI)[/green]")
         console.print(" [2] [cyan]Consultar chaves cadastradas e testar status[/cyan]")
         console.print(" [3] [yellow]Adicionar nova API Key (Google AI Studio)[/yellow]")
         console.print(" [4] [magenta]Remover ou ativar/desativar API Key[/magenta]")
@@ -252,7 +286,7 @@ def main():
             console.print("[cyan]Até logo![/cyan]")
             break
         elif choice == "1":
-            launch_gemini_cli(direct_run=False)
+            run_two_terminal_session()
             Prompt.ask("\nPressione Enter para voltar ao menu...")
         elif choice == "2":
             view_and_test_keys()
