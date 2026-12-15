@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg" alt="Python Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
   <img src="https://img.shields.io/badge/Telemetry-100%25%20Local-success.svg" alt="Local Telemetry">
-  <img src="https://img.shields.io/badge/PyPI-v0.2.0-orange.svg" alt="PyPI">
+  <img src="https://img.shields.io/badge/PyPI-v0.2.1-orange.svg" alt="PyPI">
 </p>
 
 <p align="center">

@@ -1,6 +1,7 @@
 import json
 import os
 import time
+import threading
 from datetime import datetime, timezone
 try:
     from zoneinfo import ZoneInfo
@@ -20,21 +21,16 @@ def get_pt_date() -> str:
             return pt_now.strftime("%Y-%m-%d")
         except Exception:
             pass
-    # Fallback approximation: UTC-8 (or UTC-7 during DST)
-    # Standard PT offset is UTC-8, PDT is UTC-7. Let's approximate UTC-8 or check month (March to Nov is PDT UTC-7).
     utc_now = datetime.now(timezone.utc)
     month = utc_now.month
     day = utc_now.day
-    # Simplified DST check for US: 2nd Sunday in March to 1st Sunday in November
     is_pdt = False
     if 3 < month < 11:
         is_pdt = True
     elif month == 3:
-        # March: after 2nd Sunday
-        if day >= 8: # rough approximation
+        if day >= 8:
             is_pdt = True
     elif month == 11:
-        # November: before 1st Sunday
         if day <= 7:
             is_pdt = True
     
@@ -45,9 +41,14 @@ def get_pt_date() -> str:
 class TelemetryManager:
     def __init__(self):
         self.stats_file = STATS_PATH
+        self.lock = threading.Lock()
         self.load()
 
     def load(self):
+        with self.lock:
+            self._load_unlocked()
+
+    def _load_unlocked(self):
         today = get_pt_date()
         if not self.stats_file.exists():
             self.data = {
@@ -58,17 +59,15 @@ class TelemetryManager:
                     "prompt_tokens": 0,
                     "candidates_tokens": 0
                 },
-                "keys": {}, # kid -> {"rpd": 0, "prompt_tokens": 0, "candidates_tokens": 0, "total_tokens": 0, "requests_timestamps": []}
-                "recent_requests": [] # list of dicts (max 5)
+                "keys": {},
+                "recent_requests": []
             }
-            self.save()
+            self._save_unlocked()
         else:
             try:
                 with open(self.stats_file, "r", encoding="utf-8") as f:
                     self.data = json.load(f)
-                # Check daily reset
                 if self.data.get("date") != today:
-                    # Reset daily stats, but keep history or reset counters
                     self.data["date"] = today
                     self.data["global"] = {
                         "total_requests": 0,
@@ -82,7 +81,7 @@ class TelemetryManager:
                         self.data["keys"][kid]["candidates_tokens"] = 0
                         self.data["keys"][kid]["total_tokens"] = 0
                         self.data["keys"][kid]["requests_timestamps"] = []
-                    self.save()
+                    self._save_unlocked()
             except Exception:
                 self.data = {
                     "date": today,
@@ -90,9 +89,13 @@ class TelemetryManager:
                     "keys": {},
                     "recent_requests": []
                 }
-                self.save()
+                self._save_unlocked()
 
     def save(self):
+        with self.lock:
+            self._save_unlocked()
+
+    def _save_unlocked(self):
         try:
             with open(self.stats_file, "w", encoding="utf-8") as f:
                 json.dump(self.data, f, indent=2)
@@ -100,82 +103,84 @@ class TelemetryManager:
             pass
 
     def record_request(self, kid: str, model: str, status: int, prompt_tokens: int, candidates_tokens: int, latency: float):
-        self.load() # ensure date is current
-        now = time.time()
-        
-        # Global stats
-        self.data["global"]["total_requests"] += 1
-        total_tok = prompt_tokens + candidates_tokens
-        self.data["global"]["total_tokens"] += total_tok
-        self.data["global"]["prompt_tokens"] += prompt_tokens
-        self.data["global"]["candidates_tokens"] += candidates_tokens
+        with self.lock:
+            self._load_unlocked() # ensure date is current
+            now = time.time()
+            
+            # Global stats
+            self.data["global"]["total_requests"] += 1
+            total_tok = prompt_tokens + candidates_tokens
+            self.data["global"]["total_tokens"] += total_tok
+            self.data["global"]["prompt_tokens"] += prompt_tokens
+            self.data["global"]["candidates_tokens"] += candidates_tokens
 
-        # Key stats
-        if kid not in self.data["keys"]:
-            self.data["keys"][kid] = {
+            # Key stats
+            if kid not in self.data["keys"]:
+                self.data["keys"][kid] = {
+                    "rpd": 0,
+                    "prompt_tokens": 0,
+                    "candidates_tokens": 0,
+                    "total_tokens": 0,
+                    "requests_timestamps": []
+                }
+            
+            k_stats = self.data["keys"][kid]
+            k_stats["rpd"] += 1
+            k_stats["prompt_tokens"] += prompt_tokens
+            k_stats["candidates_tokens"] += candidates_tokens
+            k_stats["total_tokens"] += total_tok
+            
+            k_stats["requests_timestamps"].append(now)
+            k_stats["requests_timestamps"] = [ts for ts in k_stats["requests_timestamps"] if now - ts <= 60]
+
+            dt_str = datetime.now().strftime("%H:%M:%S")
+            req_entry = {
+                "time": dt_str,
+                "kid": kid,
+                "model": model,
+                "status": status,
+                "tokens": total_tok,
+                "latency": round(latency, 2)
+            }
+            self.data["recent_requests"].insert(0, req_entry)
+            self.data["recent_requests"] = self.data["recent_requests"][:5]
+
+            self._save_unlocked()
+
+    def get_current_rpm(self, kid: str) -> int:
+        with self.lock:
+            self._load_unlocked()
+            if kid not in self.data["keys"]:
+                return 0
+            now = time.time()
+            timestamps = self.data["keys"][kid].get("requests_timestamps", [])
+            active_ts = [ts for ts in timestamps if now - ts <= 60]
+            return len(active_ts)
+
+    def get_global_rpm(self) -> int:
+        with self.lock:
+            self._load_unlocked()
+            now = time.time()
+            total = 0
+            for kid, k_data in self.data.get("keys", {}).items():
+                timestamps = k_data.get("requests_timestamps", [])
+                total += len([ts for ts in timestamps if now - ts <= 60])
+            return total
+
+    def get_key_stats(self, kid: str) -> dict:
+        with self.lock:
+            self._load_unlocked()
+            return self.data.get("keys", {}).get(kid, {
                 "rpd": 0,
                 "prompt_tokens": 0,
                 "candidates_tokens": 0,
                 "total_tokens": 0,
                 "requests_timestamps": []
-            }
-        
-        k_stats = self.data["keys"][kid]
-        k_stats["rpd"] += 1
-        k_stats["prompt_tokens"] += prompt_tokens
-        k_stats["candidates_tokens"] += candidates_tokens
-        k_stats["total_tokens"] += total_tok
-        
-        # Keep timestamps for sliding 60s RPM window
-        k_stats["requests_timestamps"].append(now)
-        # Prune older than 60s
-        k_stats["requests_timestamps"] = [ts for ts in k_stats["requests_timestamps"] if now - ts <= 60]
-
-        # Recent requests (max 5)
-        dt_str = datetime.now().strftime("%H:%M:%S")
-        req_entry = {
-            "time": dt_str,
-            "kid": kid,
-            "model": model,
-            "status": status,
-            "tokens": total_tok,
-            "latency": round(latency, 2)
-        }
-        self.data["recent_requests"].insert(0, req_entry)
-        self.data["recent_requests"] = self.data["recent_requests"][:5]
-
-        self.save()
-
-    def get_current_rpm(self, kid: str) -> int:
-        self.load()
-        if kid not in self.data["keys"]:
-            return 0
-        now = time.time()
-        timestamps = self.data["keys"][kid].get("requests_timestamps", [])
-        active_ts = [ts for ts in timestamps if now - ts <= 60]
-        return len(active_ts)
-
-    def get_global_rpm(self) -> int:
-        self.load()
-        now = time.time()
-        total = 0
-        for kid, k_data in self.data.get("keys", {}).items():
-            timestamps = k_data.get("requests_timestamps", [])
-            total += len([ts for ts in timestamps if now - ts <= 60])
-        return total
-
-    def get_key_stats(self, kid: str) -> dict:
-        self.load()
-        return self.data.get("keys", {}).get(kid, {
-            "rpd": 0,
-            "prompt_tokens": 0,
-            "candidates_tokens": 0,
-            "total_tokens": 0,
-            "requests_timestamps": []
-        })
+            })
 
     def get_recent_requests(self) -> list:
-        self.load()
-        return self.data.get("recent_requests", [])
+        with self.lock:
+            self._load_unlocked()
+            return list(self.data.get("recent_requests", []))
 
 telemetry = TelemetryManager()

@@ -8,6 +8,13 @@ from proxygmn.telemetry import telemetry
 class TestProxyGmnV2(unittest.TestCase):
     def setUp(self):
         self.original_config = load_config()
+        stats_path = telemetry.stats_file
+        if stats_path.exists():
+            try:
+                stats_path.unlink()
+            except Exception:
+                pass
+        telemetry.load()
 
     def tearDown(self):
         save_config(self.original_config)
@@ -25,9 +32,9 @@ class TestProxyGmnV2(unittest.TestCase):
         save_config(test_config)
         
         km = KeyManager()
-        k1 = km.get_next_key()
-        k2 = km.get_next_key()
-        k3 = km.get_next_key()
+        k1, _ = km.get_next_key()
+        k2, _ = km.get_next_key()
+        k3, _ = km.get_next_key()
 
         self.assertIsNotNone(k1)
         self.assertIsNotNone(k2)
@@ -49,8 +56,12 @@ class TestProxyGmnV2(unittest.TestCase):
 
         km = KeyManager()
         km.report_failure("key1", 429)
+        km.report_failure("key1", 500) # Should not increment fallbacks_count
 
-        k = km.get_next_key()
+        metrics = km.get_metrics()
+        self.assertEqual(metrics["fallbacks_count"], 1)
+
+        k, _ = km.get_next_key()
         self.assertEqual(k["id"], "key2")
 
     def test_extract_model_from_request(self):
@@ -76,11 +87,26 @@ class TestProxyGmnV2(unittest.TestCase):
     def test_telemetry_recording(self):
         telemetry.record_request("test_kid", "gemini-2.5-flash", 200, 10, 20, 0.5)
         stats = telemetry.get_key_stats("test_kid")
-        self.assertEqual(stats["rpd"], 1, 1)
+        self.assertEqual(stats["rpd"], 1)
         self.assertEqual(stats["prompt_tokens"], 10)
         self.assertEqual(stats["candidates_tokens"], 20)
         self.assertEqual(stats["total_tokens"], 30)
         self.assertEqual(telemetry.get_current_rpm("test_kid"), 1)
+
+    def test_telemetry_concurrency(self):
+        def worker():
+            for _ in range(50):
+                telemetry.record_request("concurrent_kid", "gemini-2.5-flash", 200, 1, 1, 0.1)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        stats = telemetry.get_key_stats("concurrent_kid")
+        self.assertEqual(stats["rpd"], 200)
+        self.assertEqual(stats["total_tokens"], 400)
 
 if __name__ == "__main__":
     unittest.main()

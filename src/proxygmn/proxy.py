@@ -103,11 +103,12 @@ class KeyManager:
         else:
             self.index = 0
 
-    def get_next_key(self):
+    def get_next_key(self) -> tuple[dict | None, float]:
+        sleep_to_perform = 0.0
         with self.lock:
             self.refresh()
             if not self.keys:
-                return None
+                return None, 0.0
             
             now = time.time()
             tried = 0
@@ -127,17 +128,20 @@ class KeyManager:
                 last = self.last_used.get(kid, 0)
                 elapsed = now - last
                 if elapsed < self.delay:
-                    sleep_time = self.delay - elapsed
-                    logger.info(f"Rate limiting key {kid}: sleeping for {sleep_time:.2f}s")
-                    time.sleep(sleep_time)
+                    sleep_to_perform = self.delay - elapsed
+                    logger.info(f"Rate limiting key {kid}: sleeping for {sleep_to_perform:.2f}s")
                 
-                self.last_used[kid] = time.time()
-                return key_info
+                self.last_used[kid] = time.time() + sleep_to_perform
+                return key_info, sleep_to_perform
             
             # If all in cooldown, pick the one with earliest cooldown expiry
             earliest_key = min(self.keys, key=lambda k: self.cooldowns.get(k["id"], 0))
-            logger.warning(f"All keys in cooldown. Forcing use of key {earliest_key['id']}")
-            return earliest_key
+            earliest_expiry = self.cooldowns.get(earliest_key["id"], 0)
+            wait_time = max(0.1, earliest_expiry - now)
+            logger.warning(f"All keys in cooldown. Waiting {wait_time:.2f}s before picking key {earliest_key['id']}")
+            sleep_to_perform = wait_time
+            self.last_used[earliest_key["id"]] = time.time() + sleep_to_perform
+            return earliest_key, sleep_to_perform
 
     def record_success(self, kid):
         with self.lock:
@@ -146,11 +150,12 @@ class KeyManager:
 
     def report_failure(self, kid, status_code):
         with self.lock:
-            cooldown_duration = 30 if status_code == 429 else 60
+            cooldown_duration = 30 if status_code == 429 else (45 if status_code == 503 else 15)
             cooldown_time = time.time() + cooldown_duration
             self.cooldowns[kid] = cooldown_time
             self.key_failures[kid] = self.key_failures.get(kid, 0) + 1
-            self.fallbacks_count += 1
+            if status_code in (429, 503):
+                self.fallbacks_count += 1
             logger.error(f"Key {kid} failed with HTTP {status_code}. Placed in cooldown for {cooldown_duration}s until {cooldown_time}")
 
     def get_metrics(self):
@@ -196,7 +201,6 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
         model_name = extract_model_from_request(path_and_query, body)
 
-        # Extract incoming headers
         headers = {}
         for header, value in self.headers.items():
             if header.lower() in ['host', 'content-length', 'transfer-encoding', 'connection']:
@@ -209,13 +213,16 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         used_key = None
 
         while attempt < max_attempts:
-            used_key = key_manager.get_next_key()
+            used_key, sleep_duration = key_manager.get_next_key()
             if not used_key:
                 try:
                     self.send_error(503, "No active API keys configured in proxygmn.")
                 except Exception:
                     pass
                 return
+
+            if sleep_duration > 0:
+                time.sleep(sleep_duration)
 
             api_key = used_key["api_key"]
             kid = used_key["id"]
@@ -238,7 +245,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             ))
 
             req_headers = headers.copy()
-            req_headers["User-Agent"] = "proxygmn-proxy/0.2.0"
+            req_headers["User-Agent"] = "proxygmn-proxy/0.2.1"
             req_headers["x-goog-api-key"] = api_key
 
             req = urllib.request.Request(target_url, data=body, headers=req_headers, method=method)
@@ -273,31 +280,55 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                 pass
             return
 
-        # Read response and stream, collecting telemetry
         try:
             resp_status = resp.status
             resp_headers_dict = dict(resp.headers.items())
             content_type = resp_headers_dict.get("Content-Type", "")
             is_sse = "text/event-stream" in content_type or "stream" in path_and_query
 
-            # Read full body for metrics & forwarding
-            resp_content = resp.read()
-            resp.close()
-
-            prompt_tokens, candidates_tokens = parse_tokens_from_response(resp_content, is_sse)
-            latency = time.time() - start_time
-            telemetry.record_request(used_key["id"], model_name, resp_status, prompt_tokens, candidates_tokens, latency)
-
-            # Send response to client
             self.send_response(resp_status)
             for header, value in resp_headers_dict.items():
                 if header.lower() in ['transfer-encoding', 'connection', 'content-length']:
                     continue
                 self.send_header(header, value)
-            self.send_header('Content-Length', str(len(resp_content)))
-            self.end_headers()
-            self.wfile.write(resp_content)
-            self.wfile.flush()
+
+            if not is_sse:
+                resp_content = resp.read()
+                resp.close()
+                self.send_header('Content-Length', str(len(resp_content)))
+                self.end_headers()
+                self.wfile.write(resp_content)
+                self.wfile.flush()
+
+                prompt_tokens, candidates_tokens = parse_tokens_from_response(resp_content, is_sse=False)
+                latency = time.time() - start_time
+                telemetry.record_request(used_key["id"], model_name, resp_status, prompt_tokens, candidates_tokens, latency)
+            else:
+                self.send_header('Cache-Control', 'no-cache')
+                self.send_header('X-Accel-Buffering', 'no')
+                self.end_headers()
+
+                accumulated_bytes = bytearray()
+                try:
+                    while True:
+                        chunk = resp.read(512)
+                        if not chunk:
+                            break
+                        accumulated_bytes.extend(chunk)
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    logger.info("Client disconnected during SSE stream (BrokenPipeError or ConnectionResetError).")
+                finally:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+
+                resp_content = bytes(accumulated_bytes)
+                prompt_tokens, candidates_tokens = parse_tokens_from_response(resp_content, is_sse=True)
+                latency = time.time() - start_time
+                telemetry.record_request(used_key["id"], model_name, resp_status, prompt_tokens, candidates_tokens, latency)
 
         except (BrokenPipeError, ConnectionResetError):
             logger.info("Client disconnected (BrokenPipeError or ConnectionResetError).")
